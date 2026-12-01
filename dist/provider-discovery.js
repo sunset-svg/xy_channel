@@ -17386,6 +17386,40 @@ function armSafetyTimer(key) {
   return timer;
 }
 
+// src/conversation/image-steer.ts
+var IMAGE_REFERENCE = /(?:^|\n)\[\[xy-steer-image:([0-9a-f-]{36})\]\](?=\n|$)/g;
+var MAX_RETAINED_IMAGE_CHARS = 32 * 1024 * 1024;
+function projectSteeredImages(context, run) {
+  run?.enable();
+  const received = /* @__PURE__ */ new Set();
+  let changed = false;
+  const messages = context.messages?.map((message) => {
+    if (message.role !== "user" || !message.content) return message;
+    const original = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+    let foundReference = false;
+    const content = original.flatMap((block) => {
+      if (block.type !== "text" || !block.text?.includes("[[xy-steer-image:")) return [block];
+      const images = [];
+      let refsInBlock = false;
+      const text = block.text.replace(IMAGE_REFERENCE, (_marker, reference) => {
+        foundReference = true;
+        refsInBlock = true;
+        if (run) images.push(...run.resolve(reference, received));
+        return "";
+      });
+      if (refsInBlock && !text.trim() && images.length === 0) {
+        return [{ ...block, text: "\uFF08\u6B64\u6D88\u606F\u7684\u56FE\u7247\u9644\u4EF6\u4E0D\u5728\u5F53\u524D\u6A21\u578B\u8BF7\u6C42\u4E2D\uFF09" }];
+      }
+      return text ? [{ ...block, text }, ...images] : images;
+    });
+    if (!foundReference) return message;
+    changed = true;
+    return { ...message, content };
+  });
+  run?.confirm(received);
+  return changed ? { ...context, messages } : context;
+}
+
 // src/utils/entitlement-failure.ts
 var ENTITLEMENT_FAILURE_TEXT = "\u7528\u6237\u6743\u76CA\u6821\u9A8C\u5931\u8D25";
 var latestModelResults = /* @__PURE__ */ new WeakMap();
@@ -18275,6 +18309,10 @@ var xiaoyiProvider = {
         model = { ...model, id: modelNameOverride };
       }
       model = applyRequestModelInput(model);
+      context = projectSteeredImages(
+        context,
+        model.input?.includes("image") ? sessionCtx?.imageSteerRun : void 0
+      );
       const cronJob = isCronTriggered(context.messages);
       if (cronJob) logger.log("[xiaoyiprovider] detected cron-triggered request, using extended retry delays");
       const streamCallOptions = {

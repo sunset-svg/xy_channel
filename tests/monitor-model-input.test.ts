@@ -87,9 +87,10 @@ describe("monitor multimodal admission", () => {
   }
   function ids() { return mocks.handle.mock.calls.map(([params]) => params.message.id); }
 
-  it("preserves same-model text steer but queues images and subsequent text in order", async () => {
+  it("admits an image steer during A and delays the next text only until image handoff", async () => {
     gates.set("first", deferred());
     gates.set("image", deferred());
+    keepActive.add("image");
     emit(message("first"));
     await drain();
     emit(message("steer"));
@@ -101,15 +102,52 @@ describe("monitor multimodal admission", () => {
     emit(message("after-image"));
     emit(message("other-session", ["text"], { session: "b" }));
     await drain();
-    expect(ids()).toEqual(["first", "steer", "other-session"]);
-    gates.get("first")!.resolve();
-    await drain();
-    expect(ids()).toEqual(["first", "steer", "other-session", "image"]);
-    expect(mocks.handle.mock.calls[3][0].forceNewTurn).toBe(true);
+    expect(ids()).toEqual(["first", "steer", "image", "other-session"]);
+    expect(mocks.handle.mock.calls[2][0]).toMatchObject({ forceNewTurn: false, steerNativeImages: true });
     gates.get("image")!.resolve();
     await drain();
-    expect(ids()).toEqual(["first", "steer", "other-session", "image", "after-image"]);
-    expect(mocks.handle.mock.calls[4][0].forceNewTurn).toBe(true);
+    expect(ids()).toEqual(["first", "steer", "image", "other-session", "after-image"]);
+    expect(mocks.handle.mock.calls[4][0]).toMatchObject({ forceNewTurn: false, steerNativeImages: false });
+  });
+
+  it("lets the next text start after an idle image fallback enters dispatch, ahead of a model change", async () => {
+    const original = deferred();
+    const imageRun = deferred();
+    const imageStarted = deferred();
+    mocks.handle.mockImplementation(async ({ message: msg, onTurnAdmitted }) => {
+      if (msg.id === "first") {
+        mocks.active.add("a");
+        onTurnAdmitted?.();
+        await original.promise;
+        mocks.active.delete("a");
+      } else if (msg.id === "image") {
+        await imageStarted.promise;
+        mocks.active.add("a");
+        onTurnAdmitted?.();
+        await imageRun.promise;
+        mocks.active.delete("a");
+      }
+    });
+    try {
+      emit(message("first"));
+      await drain();
+      emit(message("image", ["text", "image"], { image: true }));
+      emit(message("after-image"));
+      emit(message("switch-model", ["text"], { model: "Text" }));
+      await drain();
+      expect(ids()).toEqual(["first", "image"]);
+      original.resolve();
+      imageStarted.resolve();
+      await drain();
+      expect(ids()).toEqual(["first", "image", "after-image"]);
+      imageRun.resolve();
+      await drain();
+      expect(ids()).toEqual(["first", "image", "after-image", "switch-model"]);
+    } finally {
+      original.resolve();
+      imageStarted.resolve();
+      imageRun.resolve();
+    }
   });
 
   it.each([

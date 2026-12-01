@@ -75,6 +75,7 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
 
   // Create session queue for ordered message processing
   const admission = createInboundAdmissionQueue();
+  const steerAdmission = createInboundAdmissionQueue();
   const activeSelections = new Map<string, ModelSelection>();
 
   // Global gate that serializes dispatch initialization across sessions.
@@ -118,8 +119,10 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
       }
 
       activeMessages.add(messageKey);
-      const previousTurnTasks = Array.from(activeTurnTasks.get(sessionId) ?? []);
+      const previousTurnTasks = new Set(activeTurnTasks.get(sessionId));
       let forceNewTurn = false;
+      let steerNativeImages = false;
+      let releaseSteerAdmission: (() => void) | undefined;
       let selection: ModelSelection | undefined;
 
       const task = async () => {
@@ -133,10 +136,14 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
             webSocketSessionId,
             acquireDispatchInitGate,
             forceNewTurn,
+            steerNativeImages,
             onTurnAdmitted: () => {
               if (selection) {
                 activeSelections.set(sessionId, inheritSelectedModelName(activeSelections.get(sessionId), selection));
               }
+              // An idle session may have become a regular run while preparing images.
+              // Later steers can proceed as soon as that run enters dispatch.
+              releaseSteerAdmission?.();
             },
             waitForPreviousTurn: async () => {
               await Promise.allSettled(previousTurnTasks);
@@ -147,11 +154,12 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
           logger.error(`XY gateway: error handling message from ${serverId}: ${String(err)}`);
         } finally {
           activeMessages.delete(messageKey);
-          if (!hasActiveTask(sessionId)) activeSelections.delete(sessionId);
+          if (!hasActiveTask(sessionId) && !steerAdmission.hasQueued(sessionId)) activeSelections.delete(sessionId);
         }
       };
 
       const runTask = (): Promise<void> => {
+        for (const pending of activeTurnTasks.get(sessionId) ?? []) previousTurnTasks.add(pending);
         const pending = task();
         let tasksForSession = activeTurnTasks.get(sessionId);
         if (!tasksForSession) {
@@ -168,6 +176,18 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
         return pending;
       };
 
+      const enqueueFullTurn = (barrier: boolean, after = runTask): Promise<void> => {
+        const previousSteers = steerAdmission.pending(sessionId);
+        return admission.enqueue(sessionId, async () => {
+          if (previousSteers) {
+            await previousSteers;
+            // An earlier image may have promoted itself to a full turn after A ended.
+            await Promise.allSettled(activeTurnTasks.get(sessionId) ?? []);
+          }
+          await after();
+        }, barrier);
+      };
+
       // Steer detection: when queue mode is "steer" and the session has an active
       // run, process the message concurrently (skip the per-session serial queue).
       // This prevents the steer message from waiting behind the first message's
@@ -176,10 +196,10 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
       // to settle before starting a replacement dispatch.
       const messageMethod = message.method;
       if (messageMethod === "clearContext" || messageMethod === "clear_context") {
-        void admission.enqueue(sessionId, async () => {
+        void enqueueFullTurn(true, async () => {
           await runTask();
           activeSelections.delete(sessionId);
-        }, true).catch((err) => {
+        }).catch((err) => {
           logger.error(`XY gateway: queue processing failed: ${String(err)}`);
           activeMessages.delete(messageKey);
         });
@@ -202,12 +222,23 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
           const hasActiveRun = hasActiveTask(parsed.sessionId);
           const nativeImages = selection.modelCapabilities.supportsNativeImages &&
             extractFileParts(parsed.parts).some(isImageAttachment);
-          const changedSelection = hasActiveRun && modelSelectionChanged(activeSelections.get(sessionId), selection);
-          forceNewTurn = (hasActiveRun && nativeImages) || changedSelection || admission.hasBarrier(sessionId);
+          const pendingSteer = steerAdmission.hasQueued(sessionId);
+          const changedSelection = (hasActiveRun || pendingSteer) &&
+            modelSelectionChanged(activeSelections.get(sessionId), selection);
+          forceNewTurn = changedSelection || admission.hasBarrier(sessionId);
 
-          if (steerMode && hasActiveRun && !forceNewTurn) {
+          if (steerMode && (hasActiveRun || pendingSteer) && !forceNewTurn) {
             logger.log(`[MONITOR] STEER MODE: executing concurrently, sessionId=${parsed.sessionId}, messageKey=${messageKey}`);
-            void runTask().catch((err) => {
+            steerNativeImages = nativeImages;
+            // Only wait for image preparation and task handoff. The active dispatcher
+            // and already-running tools are outside this admission queue.
+            const pending = nativeImages || pendingSteer ? steerAdmission.enqueue(sessionId, () => {
+              const admitted = new Promise<void>((resolve) => { releaseSteerAdmission = resolve; });
+              return Promise.race([runTask(), admitted]);
+            }) : runTask();
+            void pending.then(() => {
+              if (!steerAdmission.hasQueued(sessionId) && !hasActiveTask(sessionId)) activeSelections.delete(sessionId);
+            }).catch((err) => {
               logger.error(`XY gateway: concurrent steer task failed for ${messageKey}: ${String(err)}`);
               activeMessages.delete(messageKey);
             });
@@ -216,13 +247,13 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
             // Later text messages must not jump ahead into the previous run.
             const barrier = forceNewTurn || admission.hasQueued(sessionId);
             forceNewTurn = barrier;
-            void admission.enqueue(sessionId, runTask, barrier).catch((err) => {
+            void enqueueFullTurn(barrier).catch((err) => {
               logger.error(`XY gateway: queue processing failed: ${String(err)}`);
               activeMessages.delete(messageKey);
             });
           }
         } catch {
-          void admission.enqueue(sessionId, runTask, true).catch((err) => {
+          void enqueueFullTurn(true).catch((err) => {
             logger.error(`XY gateway: queue processing failed: ${String(err)}`);
             activeMessages.delete(messageKey);
           });
@@ -351,6 +382,7 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
       activeTurnTasks.clear();
       activeSelections.clear();
       admission.clear();
+      steerAdmission.clear();
       logger.log(`[MONITOR-HANDLER] Cleanup complete, cleared active messages and sessions`);
 
       // 🔍 Diagnose after cleanup

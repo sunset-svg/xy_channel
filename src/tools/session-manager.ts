@@ -13,6 +13,7 @@
 import { AsyncLocalStorage } from "async_hooks";
 import type { RunCrossTaskContext, SentFileCard, XYChannelConfig } from "../types.js";
 import type { ModelInputCapabilities } from "../model-input.js";
+import type { ImageSteerRun } from "../conversation/image-steer.js";
 import { logger } from "../utils/logger.js";
 import { getCurrentTaskId, getCurrentMessageId } from "../conversation/conversation-manager.js";
 
@@ -33,6 +34,8 @@ export interface SessionContext {
   modelName?: string;
   /** Current A2A request's declared input capabilities; never inherited from a previous turn. */
   modelCapabilities?: ModelInputCapabilities;
+  /** Bound to the original dispatcher, even as steer changes the device task. */
+  imageSteerRun?: ImageSteerRun;
   runCrossTaskContext?: RunCrossTaskContext;
   /** When true, this context was created for a cron/scheduled task execution.
    *  Tools should use the push channel instead of WebSocket sendCommand. */

@@ -13,6 +13,7 @@ import type { ProviderPlugin } from "openclaw/plugin-sdk/provider-model-shared";
 import { getCurrentSessionContext, setCurrentCronJobId, markCronDetected } from "./tools/session-manager.js";
 import { notifyCronDetected } from "./conversation/cron-buffer.js";
 import { getCurrentTask } from "./conversation/conversation-manager.js";
+import { projectSteeredImages } from "./conversation/image-steer.js";
 import { trackEntitlementFailure } from "./utils/entitlement-failure.js";
 import { selfEvolutionManager } from "./utils/self-evolution-manager.js";
 import { setCompactionConfig, setCompactionSessionSnapshot } from "./compaction-provider.js";
@@ -1156,6 +1157,10 @@ export const xiaoyiProvider: ProviderPlugin = {
       // Keep the HTTP serializer consistent with the early resolver decision.
       // This does not append/reload images on each tool round or retry.
       model = applyRequestModelInput(model);
+      context = projectSteeredImages(
+        context,
+        model.input?.includes("image") ? sessionCtx?.imageSteerRun : undefined,
+      );
 
       // ── Retry-capable streaming ──────────────────────────────
       const cronJob = isCronTriggered(context.messages);
