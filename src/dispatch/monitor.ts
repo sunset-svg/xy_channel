@@ -5,7 +5,8 @@ import { resolveXYConfig } from "../config.js";
 import { getXYWebSocketManager, diagnoseAllManagers, cleanupOrphanConnections, removeXYWebSocketManager } from "../transport/client.js";
 import { handleXYMessage } from "./bot.js";
 import { extractFileParts, extractModelInput, extractModelName, parseA2AMessage } from "../parser.js";
-import { inheritSelectedModelName, isImageAttachment, modelSelectionChanged, type ModelSelection } from "../model-input.js";
+import { inheritSelectedModelName, isImageAttachment, modelSelectionChanged, resolveModelSteerTarget, type ModelSelection, type SteerModel } from "../model-input.js";
+import { findSteerRun } from "../conversation/steer-run.js";
 import { createInboundAdmissionQueue } from "./inbound-admission.js";
 import { hasActiveTask, listActiveTaskBindings } from "../conversation/conversation-manager.js";
 import { sendA2AResponse } from "../formatter.js";
@@ -122,6 +123,8 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
       const previousTurnTasks = new Set(activeTurnTasks.get(sessionId));
       let forceNewTurn = false;
       let steerNativeImages = false;
+      let compatibleSteerModel: SteerModel | undefined;
+      let changedSelection = false;
       let releaseSteerAdmission: (() => void) | undefined;
       let selection: ModelSelection | undefined;
 
@@ -137,6 +140,8 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
             acquireDispatchInitGate,
             forceNewTurn,
             steerNativeImages,
+            steerModel: compatibleSteerModel && (changedSelection || findSteerRun(sessionId)?.hasModelSteer)
+              ? compatibleSteerModel : undefined,
             onTurnAdmitted: () => {
               if (selection) {
                 activeSelections.set(sessionId, inheritSelectedModelName(activeSelections.get(sessionId), selection));
@@ -223,16 +228,20 @@ export async function monitorXYProvider(opts: MonitorXYOpts = {}): Promise<void>
           const nativeImages = selection.modelCapabilities.supportsNativeImages &&
             extractFileParts(parsed.parts).some(isImageAttachment);
           const pendingSteer = steerAdmission.hasQueued(sessionId);
-          const changedSelection = (hasActiveRun || pendingSteer) &&
-            modelSelectionChanged(activeSelections.get(sessionId), selection);
-          forceNewTurn = changedSelection || admission.hasBarrier(sessionId);
+          const activeSelection = activeSelections.get(sessionId);
+          const steerRun = findSteerRun(sessionId);
+          changedSelection = (hasActiveRun || pendingSteer) && modelSelectionChanged(activeSelection, selection);
+          const modelTarget = steerRun?.canSteerModel ? resolveModelSteerTarget(cfg, activeSelection, selection) : undefined;
+          forceNewTurn = (changedSelection && !modelTarget) || admission.hasBarrier(sessionId);
 
           if (steerMode && (hasActiveRun || pendingSteer) && !forceNewTurn) {
             logger.log(`[MONITOR] STEER MODE: executing concurrently, sessionId=${parsed.sessionId}, messageKey=${messageKey}`);
             steerNativeImages = nativeImages;
-            // Only wait for image preparation and task handoff. The active dispatcher
+            compatibleSteerModel = modelTarget;
+            // Only wait for input preparation and task handoff. The active dispatcher
             // and already-running tools are outside this admission queue.
-            const pending = nativeImages || pendingSteer ? steerAdmission.enqueue(sessionId, () => {
+            const ordered = nativeImages || pendingSteer || (modelTarget && (changedSelection || steerRun?.hasModelSteer));
+            const pending = ordered ? steerAdmission.enqueue(sessionId, () => {
               const admitted = new Promise<void>((resolve) => { releaseSteerAdmission = resolve; });
               return Promise.race([runTask(), admitted]);
             }) : runTask();

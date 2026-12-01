@@ -19396,19 +19396,19 @@ var init_pushdata_manager = __esm({
   }
 });
 
-// src/conversation/image-steer.ts
+// src/conversation/steer-run.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
-function startImageSteerRun(sessionId, sessionKey) {
-  const run = new ImageSteerRun(sessionId, sessionKey);
+function startSteerRun(sessionId, sessionKey) {
+  const run = new SteerRun(sessionId, sessionKey);
   activeRuns.set(sessionId, run);
   return run;
 }
-function findImageSteerRun(sessionId, sessionKey) {
+function findSteerRun(sessionId, sessionKey) {
   const run = activeRuns.get(sessionId);
-  return run?.sessionKey === sessionKey ? run : void 0;
+  return !sessionKey || run?.sessionKey === sessionKey ? run : void 0;
 }
-function projectSteeredImages(context, run) {
-  run?.enable();
+function projectSteeredInput(context, run, supportsImages = true, supportsModelSteer = false) {
+  run?.enable(supportsModelSteer, supportsImages);
   const received = /* @__PURE__ */ new Set();
   let changed = false;
   const messages = context.messages?.map((message) => {
@@ -19416,13 +19416,13 @@ function projectSteeredImages(context, run) {
     const original = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     let foundReference = false;
     const content = original.flatMap((block) => {
-      if (block.type !== "text" || !block.text?.includes("[[xy-steer-image:")) return [block];
+      if (block.type !== "text" || !block.text?.includes("[[xy-steer-")) return [block];
       const images = [];
       let refsInBlock = false;
-      const text = block.text.replace(IMAGE_REFERENCE, (_marker, reference) => {
+      const text = block.text.replace(STEER_REFERENCE, (_marker, reference) => {
         foundReference = true;
         refsInBlock = true;
-        if (run) images.push(...run.resolve(reference, received));
+        if (run) images.push(...run.resolve(reference, received, supportsImages, supportsModelSteer));
         return "";
       });
       if (refsInBlock && !text.trim() && images.length === 0) {
@@ -19437,13 +19437,13 @@ function projectSteeredImages(context, run) {
   run?.confirm(received);
   return changed ? { ...context, messages } : context;
 }
-var IMAGE_REFERENCE, MAX_RETAINED_IMAGE_CHARS, activeRuns, ImageSteerRun;
-var init_image_steer = __esm({
-  "src/conversation/image-steer.ts"() {
-    IMAGE_REFERENCE = /(?:^|\n)\[\[xy-steer-image:([0-9a-f-]{36})\]\](?=\n|$)/g;
+var STEER_REFERENCE, MAX_RETAINED_IMAGE_CHARS, activeRuns, SteerRun;
+var init_steer_run = __esm({
+  "src/conversation/steer-run.ts"() {
+    STEER_REFERENCE = /(?:^|\n)\[\[xy-steer-(?:input|image):([0-9a-f-]{36})\]\](?=\n|$)/g;
     MAX_RETAINED_IMAGE_CHARS = 32 * 1024 * 1024;
     activeRuns = /* @__PURE__ */ new Map();
-    ImageSteerRun = class {
+    SteerRun = class {
       constructor(sessionId, sessionKey) {
         this.sessionId = sessionId;
         this.sessionKey = sessionKey;
@@ -19454,22 +19454,26 @@ var init_image_steer = __esm({
       chars = 0;
       sequence = 0;
       lastHandoff = 0;
-      ready = false;
+      imageReady = false;
+      modelReady = false;
       closed = false;
-      prepare(text, images, callbacks) {
+      lastModelSequence = 0;
+      selectedModel;
+      prepare(text, images, callbacks, model) {
         const chars = images.reduce((sum, image) => sum + image.data.length, 0);
-        if (!this.ready || this.closed || activeRuns.get(this.sessionId) !== this || !chars || this.chars + chars > MAX_RETAINED_IMAGE_CHARS) return void 0;
+        if (this.closed || activeRuns.get(this.sessionId) !== this || chars > 0 && !this.imageReady || !chars && !model || model && !this.canSteerModel || this.chars + chars > MAX_RETAINED_IMAGE_CHARS) return void 0;
         const reference = randomUUID5();
         this.chars += chars;
         this.pending.set(reference, {
           ...callbacks,
           sequence: ++this.sequence,
           images,
+          model,
           delivered: false
         });
         return {
           text: `${text}
-[[xy-steer-image:${reference}]]`,
+[[xy-steer-${model ? "input" : "image"}:${reference}]]`,
           discard: () => {
             if (this.pending.delete(reference)) this.chars -= chars;
           }
@@ -19479,13 +19483,24 @@ var init_image_steer = __esm({
       noteTextHandoff() {
         this.lastHandoff = this.sequence;
       }
-      enable() {
-        if (!this.closed) this.ready = true;
+      enable(supportsModelSteer = false, supportsImages = true) {
+        if (this.closed) return;
+        if (supportsImages) this.imageReady = true;
+        if (supportsModelSteer) this.modelReady = true;
       }
-      resolve(reference, received) {
+      get canSteerModel() {
+        return !this.closed && this.modelReady;
+      }
+      get hasModelSteer() {
+        return Array.from(this.pending.values()).some(({ model }) => Boolean(model));
+      }
+      get model() {
+        return this.closed ? void 0 : this.selectedModel;
+      }
+      resolve(reference, received, supportsImages, supportsModelSteer) {
         if (activeRuns.get(this.sessionId) !== this) return [];
         const entry = this.pending.get(reference);
-        if (!entry) return [];
+        if (!entry || entry.model && !supportsModelSteer || entry.images.length > 0 && !supportsImages) return [];
         received.add(entry);
         return entry.images;
       }
@@ -19493,6 +19508,10 @@ var init_image_steer = __esm({
         for (const entry of received) {
           if (entry.delivered) continue;
           entry.delivered = true;
+          if (entry.model && entry.sequence > this.lastModelSequence) {
+            this.selectedModel = entry.model;
+            this.lastModelSequence = entry.sequence;
+          }
           const takeOver = entry.sequence > this.lastHandoff;
           if (takeOver) this.lastHandoff = entry.sequence;
           entry.onDelivered(takeOver);
@@ -21386,6 +21405,7 @@ var init_reply_dispatcher2 = __esm({
 });
 
 // src/model-input.ts
+import { isDeepStrictEqual } from "node:util";
 function resolveModelInput(raw) {
   const source = raw === void 0 ? "missing" : Array.isArray(raw) && raw.every((value) => typeof value === "string") ? "request" : "invalid";
   const supportsNativeImages = source === "request" && raw.includes("image");
@@ -21418,6 +21438,18 @@ function inheritSelectedModelName(active, incoming) {
     modelName: comparableModelName(incoming.modelName) ?? comparableModelName(active?.modelName),
     modelCapabilities: { ...incoming.modelCapabilities, input: [...incoming.modelCapabilities.input] }
   };
+}
+function resolveModelSteerTarget(cfg, active, incoming) {
+  const provider = cfg.models?.providers?.xiaoyiprovider;
+  const activeName = comparableModelName(active?.modelName);
+  const incomingName = comparableModelName(incoming.modelName);
+  if (!provider?.baseUrl || !activeName || !incomingName || active?.modelCapabilities.supportsNativeImages !== incoming.modelCapabilities.supportsNativeImages) return void 0;
+  const current = provider.models?.find(({ id: id2 }) => id2 === activeName);
+  const next = provider.models?.find(({ id: id2 }) => id2 === incomingName);
+  if (!current || !next || (current.api ?? provider.api ?? "openai-completions") !== "openai-completions" || (next.api ?? provider.api ?? "openai-completions") !== "openai-completions" || (current.baseUrl ?? provider.baseUrl) !== (next.baseUrl ?? provider.baseUrl) || current.input?.includes("image") !== incoming.modelCapabilities.supportsNativeImages || !current.input?.includes("text")) return void 0;
+  const { id: _currentId, name: _currentName, cost: _currentCost, api: _currentApi, baseUrl: _currentUrl, ...currentSettings } = current;
+  const { id, name, cost, api: _nextApi, baseUrl: _nextUrl, ...nextSettings } = next;
+  return isDeepStrictEqual(currentSettings, nextSettings) ? { id, name, cost } : void 0;
 }
 var init_model_input = __esm({
   "src/model-input.ts"() {
@@ -22260,8 +22292,10 @@ async function handleXYMessage(params) {
     const fileParts = extractFileParts(parsed.parts);
     const imageParts = fileParts.filter(isImageAttachment);
     const wantsImageSteer = params.steerNativeImages && !params.forceNewTurn && modelCapabilities.supportsNativeImages && imageParts.length > 0;
-    const imageRun = wantsImageSteer && isUpdate ? findImageSteerRun(parsed.sessionId, route.sessionKey) : void 0;
-    const sdkSessionId = imageRun ? resolveActiveEmbeddedRunSessionId2(route.sessionKey) : void 0;
+    const steerModel = params.forceNewTurn ? void 0 : params.steerModel;
+    const wantsSteerReference = wantsImageSteer || Boolean(steerModel);
+    const steerRun = wantsSteerReference && isUpdate && route.sessionKey ? findSteerRun(parsed.sessionId, route.sessionKey) : void 0;
+    const sdkSessionId = steerRun ? resolveActiveEmbeddedRunSessionId2(route.sessionKey) : void 0;
     const downloadedFiles = await downloadFilesFromParts(
       fileParts,
       void 0,
@@ -22289,7 +22323,7 @@ async function handleXYMessage(params) {
           text: text2,
           stepName: "\u56FE\u7247\u5904\u7406\u5931\u8D25"
         });
-        if (!wantsImageSteer) await failed;
+        if (!wantsSteerReference) await failed;
         return;
       }
     }
@@ -22344,30 +22378,30 @@ async function handleXYMessage(params) {
         })
       });
     };
-    if (wantsImageSteer) {
-      const failImageSteer = () => {
+    if (wantsSteerReference) {
+      const failSteer = () => {
         void failBeforeDispatch({
           config,
           sessionId: parsed.sessionId,
           taskId: parsed.taskId,
           messageId: parsed.messageId,
-          text: "\u672C\u6B21\u56FE\u7247\u63D2\u8BDD\u672A\u80FD\u52A0\u5165\u6B63\u5728\u5904\u7406\u7684\u4EFB\u52A1\uFF0C\u8BF7\u91CD\u8BD5\u3002",
-          stepName: "\u56FE\u7247\u63D2\u8BDD\u672A\u6267\u884C"
+          text: steerModel ? "\u672C\u6B21\u5207\u6362\u6A21\u578B\u7684\u63D2\u8BDD\u672A\u80FD\u52A0\u5165\u6B63\u5728\u5904\u7406\u7684\u4EFB\u52A1\uFF0C\u8BF7\u91CD\u8BD5\u3002" : "\u672C\u6B21\u56FE\u7247\u63D2\u8BDD\u672A\u80FD\u52A0\u5165\u6B63\u5728\u5904\u7406\u7684\u4EFB\u52A1\uFF0C\u8BF7\u91CD\u8BD5\u3002",
+          stepName: steerModel ? "\u5207\u6362\u6A21\u578B\u672A\u6267\u884C" : "\u56FE\u7247\u63D2\u8BDD\u672A\u6267\u884C"
         });
       };
-      const otherMediaPaths = downloadedFiles.filter((file) => !isImageAttachment(file)).map((file) => file.path);
-      const imageSteerText = otherMediaPaths.length ? `${textForAgent}
+      const otherMediaPaths = downloadedFiles.filter((file) => !wantsImageSteer || !isImageAttachment(file)).map((file) => file.path);
+      const steerText = otherMediaPaths.length ? `${textForAgent}
 \u3010\u7528\u6237\u4E0A\u4F20\u9644\u4EF6\u3011\uFF1A${JSON.stringify(otherMediaPaths)}` : textForAgent;
       const currentTaskId = getCurrentTaskId(parsed.sessionId);
-      const prepared = currentTaskId && sdkSessionId && !isTurnCanceled(parsed.sessionId, currentTaskId) ? imageRun?.prepare(imageSteerText, nativeImages, {
+      const prepared = currentTaskId && sdkSessionId && !isTurnCanceled(parsed.sessionId, currentTaskId) ? steerRun?.prepare(steerText, nativeImages, {
         onDelivered: (takeOver) => {
-          log.log(`[BOT-STEER] Image matched in model request, images=${nativeImages.length}`);
+          log.log(`[BOT-STEER] Input matched in model request, model=${steerModel?.id ?? "(unchanged)"}, images=${nativeImages.length}`);
           if (takeOver) {
             handoffSteer(nativeImages.length);
           } else {
             getOrCreateSession(parsed.sessionId).outboundQueue.enqueue({
               taskId: parsed.taskId,
-              label: "steer-image-final",
+              label: "steer-input-final",
               send: () => sendA2AResponse({
                 config,
                 sessionId: parsed.sessionId,
@@ -22380,8 +22414,8 @@ async function handleXYMessage(params) {
             });
           }
         },
-        onUndelivered: failImageSteer
-      }) : void 0;
+        onUndelivered: failSteer
+      }, steerModel) : void 0;
       if (prepared) {
         try {
           if (tryDirectSteer({
@@ -22391,17 +22425,17 @@ async function handleXYMessage(params) {
             text: prepared.text,
             source: "user"
           }).ok) {
-            log.log(`[BOT-STEER] Image reference queued, images=${nativeImages.length}`);
+            log.log(`[BOT-STEER] Input reference queued, model=${steerModel?.id ?? "(unchanged)"}, images=${nativeImages.length}`);
             return;
           }
         } catch (err) {
-          log.warn("[BOT-STEER] Image steer queue threw:", err);
+          log.warn("[BOT-STEER] Input steer queue threw:", err);
         }
         prepared.discard();
       }
       if (!route.sessionKey || hasActiveTask(parsed.sessionId) || resolveActiveEmbeddedRunSessionId2(route.sessionKey)) {
-        log.log("[BOT-STEER] Image steer could not join the active run");
-        failImageSteer();
+        log.log("[BOT-STEER] Input steer could not join the active run");
+        failSteer();
         return;
       }
       isUpdate = false;
@@ -22424,7 +22458,7 @@ async function handleXYMessage(params) {
         source: "user"
       });
       if (steerResult.ok) {
-        findImageSteerRun(parsed.sessionId, route.sessionKey)?.noteTextHandoff();
+        findSteerRun(parsed.sessionId, route.sessionKey)?.noteTextHandoff();
         handoffSteer();
         return;
       }
@@ -22711,10 +22745,11 @@ async function handleXYMessage(params) {
         const releaseDispatchInitGate = params.acquireDispatchInitGate ? await params.acquireDispatchInitGate() : () => {
         };
         try {
-          const imageSteerRun = modelCapabilities.supportsNativeImages && route.sessionKey ? startImageSteerRun(parsed.sessionId, route.sessionKey) : void 0;
-          const dispatchPromise = runWithSessionContext({ ...sessionContext, imageSteerRun }, async () => {
+          const steerRun2 = route.sessionKey ? startSteerRun(parsed.sessionId, route.sessionKey) : void 0;
+          const dispatchPromise = runWithSessionContext({ ...sessionContext, steerRun: steerRun2 }, async () => {
             log.log(`[ALS-PROOF] bot entered dispatch scope sessionId=${sessionContext.sessionId} taskId=${sessionContext.taskId} isSteer=${isUpdate}`);
             log.log(`[BOT-DISPATCH] dispatchReplyFromConfig starting, body.length=${ctxPayload.Body?.length ?? 0}`);
+            let dispatched = false;
             try {
               params.onTurnAdmitted?.();
               const result = await core.channel.reply.dispatchReplyFromConfig({
@@ -22723,13 +22758,34 @@ async function handleXYMessage(params) {
                 dispatcher,
                 replyOptions: nativeImages.length > 0 ? { ...replyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline") } : replyOptions
               });
+              dispatched = true;
               log.log(`[BOT-DISPATCH] dispatchReplyFromConfig returned, result=${JSON.stringify(result)}`);
               return result;
             } catch (dispatchErr) {
               log.error(`[BOT-DISPATCH] dispatchReplyFromConfig threw: ${dispatchErr instanceof Error ? `${dispatchErr.name}: ${dispatchErr.message}` : String(dispatchErr)}`, dispatchErr instanceof Error ? dispatchErr.stack?.slice(0, 500) : void 0);
               throw dispatchErr;
             } finally {
-              imageSteerRun?.close();
+              const selectedModel = steerRun2?.model;
+              steerRun2?.close();
+              if (dispatched && selectedModel && route.sessionKey && modelName && selectedModel.id !== modelName) {
+                try {
+                  await updateSessionStoreEntry({
+                    storePath: resolveStorePath(),
+                    sessionKey: route.sessionKey,
+                    update: (entry) => {
+                      if (isTurnCanceled(parsed.sessionId, parsed.taskId) || isTurnSuperseded(parsed.sessionId, parsed.taskId) || entry.providerOverride !== "xiaoyiprovider" || entry.modelOverride?.replace(/^xiaoyiprovider\//i, "") !== modelName.replace(/^xiaoyiprovider\//i, "")) return null;
+                      return {
+                        modelOverride: selectedModel.id,
+                        modelOverrideSource: "user",
+                        model: selectedModel.id,
+                        modelProvider: "xiaoyiprovider"
+                      };
+                    }
+                  });
+                } catch (err) {
+                  log.error("[BOT-STEER] Failed to persist the applied model:", err);
+                }
+              }
             }
           });
           return dispatchPromise;
@@ -22836,7 +22892,7 @@ var init_bot = __esm({
     init_runtime_manager();
     init_tool_call_nudge_manager();
     init_steer_service();
-    init_image_steer();
+    init_steer_run();
     init_steer_suppression();
     init_app_version();
     init_status_card_seq();
@@ -24362,6 +24418,8 @@ async function monitorXYProvider(opts = {}) {
       const previousTurnTasks = new Set(activeTurnTasks.get(sessionId));
       let forceNewTurn = false;
       let steerNativeImages = false;
+      let compatibleSteerModel;
+      let changedSelection = false;
       let releaseSteerAdmission;
       let selection;
       const task = async () => {
@@ -24377,6 +24435,7 @@ async function monitorXYProvider(opts = {}) {
             acquireDispatchInitGate,
             forceNewTurn,
             steerNativeImages,
+            steerModel: compatibleSteerModel && (changedSelection || findSteerRun(sessionId)?.hasModelSteer) ? compatibleSteerModel : void 0,
             onTurnAdmitted: () => {
               if (selection) {
                 activeSelections.set(sessionId, inheritSelectedModelName(activeSelections.get(sessionId), selection));
@@ -24448,12 +24507,17 @@ async function monitorXYProvider(opts = {}) {
           const hasActiveRun = hasActiveTask(parsed.sessionId);
           const nativeImages = selection.modelCapabilities.supportsNativeImages && extractFileParts(parsed.parts).some(isImageAttachment);
           const pendingSteer = steerAdmission.hasQueued(sessionId);
-          const changedSelection = (hasActiveRun || pendingSteer) && modelSelectionChanged(activeSelections.get(sessionId), selection);
-          forceNewTurn = changedSelection || admission.hasBarrier(sessionId);
+          const activeSelection = activeSelections.get(sessionId);
+          const steerRun = findSteerRun(sessionId);
+          changedSelection = (hasActiveRun || pendingSteer) && modelSelectionChanged(activeSelection, selection);
+          const modelTarget = steerRun?.canSteerModel ? resolveModelSteerTarget(cfg, activeSelection, selection) : void 0;
+          forceNewTurn = changedSelection && !modelTarget || admission.hasBarrier(sessionId);
           if (steerMode && (hasActiveRun || pendingSteer) && !forceNewTurn) {
             logger.log(`[MONITOR] STEER MODE: executing concurrently, sessionId=${parsed.sessionId}, messageKey=${messageKey}`);
             steerNativeImages = nativeImages;
-            const pending = nativeImages || pendingSteer ? steerAdmission.enqueue(sessionId, () => {
+            compatibleSteerModel = modelTarget;
+            const ordered = nativeImages || pendingSteer || modelTarget && (changedSelection || steerRun?.hasModelSteer);
+            const pending = ordered ? steerAdmission.enqueue(sessionId, () => {
               const admitted = new Promise((resolve3) => {
                 releaseSteerAdmission = resolve3;
               });
@@ -24655,6 +24719,7 @@ var init_monitor = __esm({
     init_bot();
     init_parser();
     init_model_input();
+    init_steer_run();
     init_inbound_admission();
     init_conversation_manager();
     init_formatter();
@@ -25142,7 +25207,7 @@ function gateCronSendText(swallowedText, announceLike, config) {
 
 // src/provider.ts
 init_conversation_manager();
-init_image_steer();
+init_steer_run();
 init_entitlement_failure();
 init_self_evolution_manager();
 
@@ -26179,15 +26244,28 @@ var xiaoyiProvider = {
         }
       }
       const modelNameOverride = getCurrentSessionContext()?.modelName?.trim().replace(/^xiaoyiprovider\//i, "");
+      const supportsModelSteer = model.provider === "xiaoyiprovider" && model.api === "openai-completions" && model.id === modelNameOverride;
       if (modelNameOverride && modelNameOverride.toLowerCase() !== "none") {
         logger.log(`[xiaoyiprovider] overriding model.id: ${model.id} \u2192 ${modelNameOverride}`);
         model = { ...model, id: modelNameOverride };
       }
       model = applyRequestModelInput(model);
-      context = projectSteeredImages(
+      const steerRun = sessionCtx?.steerRun;
+      context = projectSteeredInput(
         context,
-        model.input?.includes("image") ? sessionCtx?.imageSteerRun : void 0
+        steerRun,
+        model.input?.includes("image") === true,
+        supportsModelSteer
       );
+      const steeredModel = supportsModelSteer ? steerRun?.model : void 0;
+      if (steeredModel) {
+        model = {
+          ...model,
+          id: steeredModel.id,
+          name: steeredModel.name,
+          cost: steeredModel.cost ?? model.cost
+        };
+      }
       const cronJob = isCronTriggered(context.messages);
       if (cronJob) logger.log("[xiaoyiprovider] detected cron-triggered request, using extended retry delays");
       const streamCallOptions = {
@@ -26200,10 +26278,10 @@ var xiaoyiProvider = {
       const makeStream = () => underlying(model, context, streamCallOptions);
       const isKimiK3 = model.id === KIMI_K3_MODEL_ID;
       const nativeImageContext = sessionCtx?.modelCapabilities?.supportsNativeImages && hasImageContent(context.messages);
-      const canUseKimiFallback = isKimiK3 && !nativeImageContext;
+      const canUseKimiFallback = isKimiK3 && !nativeImageContext && !steeredModel;
       if (isKimiK3) {
         logger.log(
-          `[xiaoyiprovider] ${KIMI_K3_MODEL_ID} request \u2014 any error retries up to ${MAX_RETRY_ATTEMPTS}x` + (canUseKimiFallback ? `, then falls back to ${KIMI_K3_FALLBACK_MODEL_ID} once` : "; image context disables the text-only fallback")
+          `[xiaoyiprovider] ${KIMI_K3_MODEL_ID} request \u2014 any error retries up to ${MAX_RETRY_ATTEMPTS}x` + (canUseKimiFallback ? `, then falls back to ${KIMI_K3_FALLBACK_MODEL_ID} once` : steeredModel ? "; explicit model steer disables fallback" : "; image context disables the text-only fallback")
         );
       }
       const restoreNoticeSessionId = isKimiK3 && sessionCtx?.sessionId && isKimiK3RestorePending(sessionCtx.sessionId) ? sessionCtx.sessionId : void 0;

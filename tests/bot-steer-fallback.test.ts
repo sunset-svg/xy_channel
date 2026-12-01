@@ -140,7 +140,7 @@ vi.mock("../src/utils/logger.js", () => ({
 }));
 
 import { handleXYMessage } from "../src/dispatch/bot.js";
-import { findImageSteerRun, projectSteeredImages, startImageSteerRun } from "../src/conversation/image-steer.js";
+import { findSteerRun, projectSteeredInput, startSteerRun } from "../src/conversation/steer-run.js";
 import {
   bindSessionKey,
   deleteSession,
@@ -188,7 +188,7 @@ describe("bot steer fallback sequencing", () => {
   });
 
   afterEach(() => {
-    findImageSteerRun("session-steer", "agent:main:direct:session-steer")?.close();
+    findSteerRun("session-steer", "agent:main:direct:session-steer")?.close();
     for (const session of listSessions()) {
       deleteSession(session.sessionId);
     }
@@ -326,7 +326,7 @@ describe("bot steer fallback sequencing", () => {
   }
 
   function startProviderRun() {
-    const imageRun = startImageSteerRun("session-steer", "agent:main:direct:session-steer");
+    const imageRun = startSteerRun("session-steer", "agent:main:direct:session-steer");
     imageRun.enable();
     mocks.resolveActiveEmbeddedRunSessionId.mockReturnValue("sdk-session-a");
     return imageRun;
@@ -352,7 +352,7 @@ describe("bot steer fallback sequencing", () => {
       expect(text).not.toContain(images[0].data);
       expect(getCurrentTaskId("session-steer")).toBe("task-old");
       expect(mocks.sendA2AResponse).not.toHaveBeenCalled();
-      const projected = projectSteeredImages({ messages: [{ role: "user", content: text, timestamp: 0 }] }, imageRun);
+      const projected = projectSteeredInput({ messages: [{ role: "user", content: text, timestamp: 0 }] }, imageRun);
       expect(projected.messages[0].content).toEqual([{ type: "text", text: "还有体育新闻" }, ...images]);
       expect(getCurrentTaskId("session-steer")).toBe("task-new");
       expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({ taskId: "task-old", final: true }));
@@ -400,7 +400,7 @@ describe("bot steer fallback sequencing", () => {
     const nextMessage = { ...message, id: "message-c", params: { ...message.params, id: "task-c" } };
     await handleXYMessage({ ...params, message: nextMessage });
     expect(getCurrentTaskId("session-steer")).toBe("task-c");
-    projectSteeredImages({ messages: [{ role: "user", content: imageText, timestamp: 0 }] }, imageRun);
+    projectSteeredInput({ messages: [{ role: "user", content: imageText, timestamp: 0 }] }, imageRun);
     await getOrCreateSession("session-steer").outboundQueue.whenIdle();
     expect(getCurrentTaskId("session-steer")).toBe("task-c");
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
@@ -425,6 +425,41 @@ describe("bot steer fallback sequencing", () => {
       await getOrCreateSession("session-steer").outboundQueue.whenIdle();
     }
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({ taskId: "task-new", final: true }));
+  });
+
+  it("persists an applied model only after dispatch, without overwriting a later selection", async () => {
+    deleteSession("session-steer");
+    const selected = { id: "ModelB", name: "Model B", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    let entry = { modelOverride: "ModelA", providerOverride: "xiaoyiprovider" };
+    mocks.extractModelName.mockReturnValue("ModelA");
+    mocks.updateSessionStoreEntry.mockImplementation(async ({ update }) => {
+      const patch = await update(entry);
+      if (patch) entry = { ...entry, ...patch };
+      return entry;
+    });
+    mocks.dispatchReplyFromConfig.mockImplementation(async () => {
+      const scope = findSteerRun("session-steer")!;
+      scope.enable(true, false);
+      mocks.resolveActiveEmbeddedRunSessionId.mockReturnValue("sdk-session-a");
+      mocks.tryDirectSteer.mockReturnValue({ ok: true, mode: "direct" });
+      await handleXYMessage({
+        cfg: {}, runtime: { error: mocks.error }, accountId: "default", steerModel: selected,
+        message: { ...message, id: "message-b", params: { ...message.params, id: "task-b" } },
+      });
+      const { text } = mocks.tryDirectSteer.mock.calls[0][0];
+      expect(getCurrentTaskId("session-steer")).toBe("task-new");
+      projectSteeredInput({ messages: [{ role: "user", content: text, timestamp: 0 }] }, scope, false, true);
+      expect(getCurrentTaskId("session-steer")).toBe("task-b");
+      expect(entry.modelOverride).toBe("ModelA");
+      expect(mocks.updateSessionStoreEntry).toHaveBeenCalledTimes(1);
+      return { queuedFinal: true };
+    });
+    await handleXYMessage({ cfg: {}, runtime: { error: mocks.error }, message, accountId: "default" });
+    expect(entry.modelOverride).toBe("ModelB");
+    expect(mocks.dispatchReplyFromConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.updateSessionStoreEntry).toHaveBeenCalledTimes(2);
+    const persist = mocks.updateSessionStoreEntry.mock.calls[1][0].update;
+    expect(persist({ modelOverride: "ModelC", providerOverride: "xiaoyiprovider" })).toBeNull();
   });
 
   it("starts a normal native image turn when A completes during attachment preparation", async () => {

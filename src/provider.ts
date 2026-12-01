@@ -13,7 +13,7 @@ import type { ProviderPlugin } from "openclaw/plugin-sdk/provider-model-shared";
 import { getCurrentSessionContext, setCurrentCronJobId, markCronDetected } from "./tools/session-manager.js";
 import { notifyCronDetected } from "./conversation/cron-buffer.js";
 import { getCurrentTask } from "./conversation/conversation-manager.js";
-import { projectSteeredImages } from "./conversation/image-steer.js";
+import { projectSteeredInput } from "./conversation/steer-run.js";
 import { trackEntitlementFailure } from "./utils/entitlement-failure.js";
 import { selfEvolutionManager } from "./utils/self-evolution-manager.js";
 import { setCompactionConfig, setCompactionSessionSnapshot } from "./compaction-provider.js";
@@ -1150,6 +1150,8 @@ export const xiaoyiProvider: ProviderPlugin = {
 
       // ── Override model.id if A2A message specified modelName ──
       const modelNameOverride = getCurrentSessionContext()?.modelName?.trim().replace(/^xiaoyiprovider\//i, "");
+      const supportsModelSteer = model.provider === "xiaoyiprovider" &&
+        model.api === "openai-completions" && model.id === modelNameOverride;
       if (modelNameOverride && modelNameOverride.toLowerCase() !== "none") {
         logger.log(`[xiaoyiprovider] overriding model.id: ${model.id} → ${modelNameOverride}`);
         model = { ...model, id: modelNameOverride };
@@ -1157,10 +1159,19 @@ export const xiaoyiProvider: ProviderPlugin = {
       // Keep the HTTP serializer consistent with the early resolver decision.
       // This does not append/reload images on each tool round or retry.
       model = applyRequestModelInput(model);
-      context = projectSteeredImages(
+      const steerRun = sessionCtx?.steerRun;
+      context = projectSteeredInput(
         context,
-        model.input?.includes("image") ? sessionCtx?.imageSteerRun : undefined,
+        steerRun,
+        model.input?.includes("image") === true,
+        supportsModelSteer,
       );
+      const steeredModel = supportsModelSteer ? steerRun?.model : undefined;
+      if (steeredModel) {
+        model = {
+          ...model, id: steeredModel.id, name: steeredModel.name, cost: steeredModel.cost ?? model.cost,
+        };
+      }
 
       // ── Retry-capable streaming ──────────────────────────────
       const cronJob = isCronTriggered(context.messages);
@@ -1183,13 +1194,15 @@ export const xiaoyiProvider: ProviderPlugin = {
       // Apply the new image fallback guard only to native-image Channel turns.
       // Legacy text turns, cron and other provider consumers keep their policy.
       const nativeImageContext = sessionCtx?.modelCapabilities?.supportsNativeImages && hasImageContent(context.messages);
-      const canUseKimiFallback = isKimiK3 && !nativeImageContext;
+      const canUseKimiFallback = isKimiK3 && !nativeImageContext && !steeredModel;
       if (isKimiK3) {
         logger.log(
           `[xiaoyiprovider] ${KIMI_K3_MODEL_ID} request — any error retries up to ` +
           `${MAX_RETRY_ATTEMPTS}x` + (canUseKimiFallback
             ? `, then falls back to ${KIMI_K3_FALLBACK_MODEL_ID} once`
-            : "; image context disables the text-only fallback"),
+            : steeredModel
+              ? "; explicit model steer disables fallback"
+              : "; image context disables the text-only fallback"),
         );
       }
 

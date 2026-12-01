@@ -9,7 +9,7 @@ import { createLegacyReplyDispatcher } from "../legacy/reply-dispatcher.js";
 import { sendStatusUpdate as legacySendStatusUpdate } from "../legacy/formatter.js";
 import { parseA2AMessage, extractTextFromParts, extractFileParts, extractPushId, extractDeviceType, extractAppVer, extractSdkApiVersion, extractModelName, extractModelInput, extractTriggerData, extractRunCrossTaskContext, isClearContextMessage, isTasksCancelMessage } from "../parser.js";
 import { downloadFilesFromParts } from "../file-download.js";
-import { isImageAttachment } from "../model-input.js";
+import { isImageAttachment, type SteerModel } from "../model-input.js";
 import { loadNativeImages, NATIVE_IMAGE_MAX_BYTES, NativeImageInputError } from "../native-images.js";
 import { resolveXYConfig } from "../config.js";
 import { sendStatusUpdate, sendClearContextResponse, sendTasksCancelResponse, sendA2AResponse, sendDisplayTaskCardData } from "../formatter.js";
@@ -25,7 +25,7 @@ import { selfEvolutionManager } from "../utils/self-evolution-manager.js";
 import { saveRuntimeInfo } from "../utils/runtime-manager.js";
 import { toolCallNudgeManager } from "../utils/tool-call-nudge-manager.js";
 import { tryDirectSteer } from "../conversation/steer-service.js";
-import { findImageSteerRun, startImageSteerRun } from "../conversation/image-steer.js";
+import { findSteerRun, startSteerRun } from "../conversation/steer-run.js";
 import { hasStreamActivity, markSteerSuppression } from "../utils/steer-suppression.js";
 import { markAppVersion, isLegacyAppVersion } from "../utils/app-version.js";
 import { getCurrentStatusCardSeq } from "../utils/status-card-seq.js";
@@ -119,6 +119,8 @@ export interface HandleXYMessageParams {
   forceNewTurn?: boolean;
   /** The monitor admitted this same-model image message to the steer path. */
   steerNativeImages?: boolean;
+  /** Compatible same-provider model requested for the live run. */
+  steerModel?: SteerModel;
   /** Commit the monitor's model snapshot only after this complete turn is admitted. */
   onTurnAdmitted?: () => void;
 }
@@ -399,8 +401,12 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
     const imageParts = fileParts.filter(isImageAttachment);
     const wantsImageSteer = params.steerNativeImages && !params.forceNewTurn &&
       modelCapabilities.supportsNativeImages && imageParts.length > 0;
-    const imageRun = wantsImageSteer && isUpdate ? findImageSteerRun(parsed.sessionId, route.sessionKey) : undefined;
-    const sdkSessionId = imageRun ? resolveActiveEmbeddedRunSessionId(route.sessionKey) : undefined;
+    const steerModel = params.forceNewTurn ? undefined : params.steerModel;
+    const wantsSteerReference = wantsImageSteer || Boolean(steerModel);
+    const steerRun = wantsSteerReference && isUpdate && route.sessionKey
+      ? findSteerRun(parsed.sessionId, route.sessionKey)
+      : undefined;
+    const sdkSessionId = steerRun ? resolveActiveEmbeddedRunSessionId(route.sessionKey) : undefined;
     const downloadedFiles = await downloadFilesFromParts(fileParts, undefined,
       modelCapabilities.supportsNativeImages ? { maxImageBytes: NATIVE_IMAGE_MAX_BYTES } : undefined);
     log.log(`[BOT] Downloaded ${downloadedFiles.length} file(s)`);
@@ -423,7 +429,7 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
           config, sessionId: parsed.sessionId, taskId: parsed.taskId,
           messageId: parsed.messageId, text, stepName: "图片处理失败",
         });
-        if (!wantsImageSteer) await failed;
+        if (!wantsSteerReference) await failed;
         return;
       }
     }
@@ -493,22 +499,25 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
       });
     };
 
-    if (wantsImageSteer) {
-      const failImageSteer = () => {
+    if (wantsSteerReference) {
+      const failSteer = () => {
         void failBeforeDispatch({
           config, sessionId: parsed.sessionId, taskId: parsed.taskId, messageId: parsed.messageId,
-          text: "本次图片插话未能加入正在处理的任务，请重试。", stepName: "图片插话未执行",
+          text: steerModel
+            ? "本次切换模型的插话未能加入正在处理的任务，请重试。"
+            : "本次图片插话未能加入正在处理的任务，请重试。",
+          stepName: steerModel ? "切换模型未执行" : "图片插话未执行",
         });
       };
-      const otherMediaPaths = downloadedFiles.filter((file) => !isImageAttachment(file)).map((file) => file.path);
-      const imageSteerText = otherMediaPaths.length
+      const otherMediaPaths = downloadedFiles.filter((file) => !wantsImageSteer || !isImageAttachment(file)).map((file) => file.path);
+      const steerText = otherMediaPaths.length
         ? `${textForAgent}\n【用户上传附件】：${JSON.stringify(otherMediaPaths)}`
         : textForAgent;
       const currentTaskId = getCurrentTaskId(parsed.sessionId);
       const prepared = currentTaskId && sdkSessionId && !isTurnCanceled(parsed.sessionId, currentTaskId)
-        ? imageRun?.prepare(imageSteerText, nativeImages, {
+        ? steerRun?.prepare(steerText, nativeImages, {
             onDelivered: (takeOver) => {
-              log.log(`[BOT-STEER] Image matched in model request, images=${nativeImages.length}`);
+              log.log(`[BOT-STEER] Input matched in model request, model=${steerModel?.id ?? "(unchanged)"}, images=${nativeImages.length}`);
               if (takeOver) {
                 handoffSteer(nativeImages.length);
               } else {
@@ -516,7 +525,7 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
                 // after confirming that its image reached the model request.
                 getOrCreateSession(parsed.sessionId).outboundQueue.enqueue({
                   taskId: parsed.taskId,
-                  label: "steer-image-final",
+                  label: "steer-input-final",
                   send: () => sendA2AResponse({
                     config, sessionId: parsed.sessionId, taskId: parsed.taskId, messageId: parsed.messageId,
                     text: "", append: true, final: true,
@@ -524,8 +533,8 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
                 });
               }
             },
-            onUndelivered: failImageSteer,
-          })
+            onUndelivered: failSteer,
+          }, steerModel)
         : undefined;
       if (prepared) {
         try {
@@ -536,18 +545,18 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
             text: prepared.text,
             source: "user",
           }).ok) {
-            log.log(`[BOT-STEER] Image reference queued, images=${nativeImages.length}`);
+            log.log(`[BOT-STEER] Input reference queued, model=${steerModel?.id ?? "(unchanged)"}, images=${nativeImages.length}`);
             return;
           }
         } catch (err) {
-          log.warn("[BOT-STEER] Image steer queue threw:", err);
+          log.warn("[BOT-STEER] Input steer queue threw:", err);
         }
         prepared.discard();
       }
       // Only an idle session may start a full turn once the former run has ended.
       if (!route.sessionKey || hasActiveTask(parsed.sessionId) || resolveActiveEmbeddedRunSessionId(route.sessionKey)) {
-        log.log("[BOT-STEER] Image steer could not join the active run");
-        failImageSteer();
+        log.log("[BOT-STEER] Input steer could not join the active run");
+        failSteer();
         return;
       }
       isUpdate = false;
@@ -588,7 +597,7 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
             source: "user",
           });
       if (steerResult.ok) {
-        findImageSteerRun(parsed.sessionId, route.sessionKey)?.noteTextHandoff();
+        findSteerRun(parsed.sessionId, route.sessionKey)?.noteTextHandoff();
         handoffSteer();
         return;
       }
@@ -959,12 +968,13 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
           : () => {};
         try {
           // 仅在 dispatch 初始化期间持有全局门；长任务执行与 steer 回退等待不占门。
-          const imageSteerRun = modelCapabilities.supportsNativeImages && route.sessionKey
-            ? startImageSteerRun(parsed.sessionId, route.sessionKey)
+          const steerRun = route.sessionKey
+            ? startSteerRun(parsed.sessionId, route.sessionKey)
             : undefined;
-          const dispatchPromise = runWithSessionContext({ ...sessionContext, imageSteerRun }, async () => {
+          const dispatchPromise = runWithSessionContext({ ...sessionContext, steerRun }, async () => {
             log.log(`[ALS-PROOF] bot entered dispatch scope sessionId=${(sessionContext as any).sessionId} taskId=${(sessionContext as any).taskId} isSteer=${isUpdate}`);
             log.log(`[BOT-DISPATCH] dispatchReplyFromConfig starting, body.length=${(ctxPayload.Body as string)?.length ?? 0}`);
+            let dispatched = false;
             try {
               params.onTurnAdmitted?.();
               const result = await core.channel.reply.dispatchReplyFromConfig({
@@ -975,6 +985,7 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
                   ? { ...replyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline" as const) }
                   : replyOptions,
               });
+              dispatched = true;
 
               log.log(`[BOT-DISPATCH] dispatchReplyFromConfig returned, result=${JSON.stringify(result)}`);
 
@@ -983,7 +994,32 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
               log.error(`[BOT-DISPATCH] dispatchReplyFromConfig threw: ${dispatchErr instanceof Error ? `${dispatchErr.name}: ${dispatchErr.message}` : String(dispatchErr)}`, dispatchErr instanceof Error ? dispatchErr.stack?.slice(0, 500) : undefined);
               throw dispatchErr;
             } finally {
-              imageSteerRun?.close();
+              const selectedModel = steerRun?.model;
+              steerRun?.close();
+              if (dispatched && selectedModel && route.sessionKey && modelName && selectedModel.id !== modelName) {
+                try {
+                  // The old run has finished persisting its metadata. Keep any
+                  // newer model change made outside this dispatcher.
+                  await updateSessionStoreEntry({
+                    storePath: resolveStorePath(),
+                    sessionKey: route.sessionKey,
+                    update: (entry) => {
+                      if (isTurnCanceled(parsed.sessionId, parsed.taskId) ||
+                          isTurnSuperseded(parsed.sessionId, parsed.taskId) ||
+                          entry.providerOverride !== "xiaoyiprovider" ||
+                          entry.modelOverride?.replace(/^xiaoyiprovider\//i, "") !== modelName.replace(/^xiaoyiprovider\//i, "")) return null;
+                      return {
+                        modelOverride: selectedModel.id,
+                        modelOverrideSource: "user",
+                        model: selectedModel.id,
+                        modelProvider: "xiaoyiprovider",
+                      };
+                    },
+                  });
+                } catch (err) {
+                  log.error("[BOT-STEER] Failed to persist the applied model:", err);
+                }
+              }
             }
           });
 

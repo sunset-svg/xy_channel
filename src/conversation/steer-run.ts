@@ -1,46 +1,54 @@
 import { randomUUID } from "node:crypto";
 import type { Context } from "openclaw/plugin-sdk/llm";
 import type { NativeImageContent } from "../native-images.js";
+import type { SteerModel } from "../model-input.js";
 
-const IMAGE_REFERENCE = /(?:^|\n)\[\[xy-steer-image:([0-9a-f-]{36})\]\](?=\n|$)/g;
+const STEER_REFERENCE = /(?:^|\n)\[\[xy-steer-(?:input|image):([0-9a-f-]{36})\]\](?=\n|$)/g;
 // Limit encoded images retained across tool calls in one live dispatcher.
 const MAX_RETAINED_IMAGE_CHARS = 32 * 1024 * 1024;
 
-type PendingImage = {
+type PendingInput = {
   sequence: number;
   images: NativeImageContent[];
+  model?: SteerModel;
   delivered: boolean;
   onDelivered: (takeOver: boolean) => void;
   onUndelivered: () => void;
 };
 
-const activeRuns = new Map<string, ImageSteerRun>();
+const activeRuns = new Map<string, SteerRun>();
 
-export class ImageSteerRun {
-  private readonly pending = new Map<string, PendingImage>();
+export class SteerRun {
+  private readonly pending = new Map<string, PendingInput>();
   private chars = 0;
   private sequence = 0;
   private lastHandoff = 0;
-  private ready = false;
+  private imageReady = false;
+  private modelReady = false;
   private closed = false;
+  private lastModelSequence = 0;
+  private selectedModel?: SteerModel;
 
   constructor(readonly sessionId: string, readonly sessionKey: string) {}
 
   prepare(
     text: string,
     images: NativeImageContent[],
-    callbacks: Pick<PendingImage, "onDelivered" | "onUndelivered">,
+    callbacks: Pick<PendingInput, "onDelivered" | "onUndelivered">,
+    model?: SteerModel,
   ): { text: string; discard: () => void } | undefined {
     const chars = images.reduce((sum, image) => sum + image.data.length, 0);
-    if (!this.ready || this.closed || activeRuns.get(this.sessionId) !== this ||
-        !chars || this.chars + chars > MAX_RETAINED_IMAGE_CHARS) return undefined;
+    if (this.closed || activeRuns.get(this.sessionId) !== this ||
+        (chars > 0 && !this.imageReady) ||
+        (!chars && !model) || (model && !this.canSteerModel) ||
+        this.chars + chars > MAX_RETAINED_IMAGE_CHARS) return undefined;
     const reference = randomUUID();
     this.chars += chars;
     this.pending.set(reference, {
-      ...callbacks, sequence: ++this.sequence, images, delivered: false,
+      ...callbacks, sequence: ++this.sequence, images, model, delivered: false,
     });
     return {
-      text: `${text}\n[[xy-steer-image:${reference}]]`,
+      text: `${text}\n[[xy-steer-${model ? "input" : "image"}:${reference}]]`,
       discard: () => {
         if (this.pending.delete(reference)) this.chars -= chars;
       },
@@ -52,22 +60,45 @@ export class ImageSteerRun {
     this.lastHandoff = this.sequence;
   }
 
-  enable(): void {
-    if (!this.closed) this.ready = true;
+  enable(supportsModelSteer = false, supportsImages = true): void {
+    if (this.closed) return;
+    if (supportsImages) this.imageReady = true;
+    if (supportsModelSteer) this.modelReady = true;
   }
 
-  resolve(reference: string, received: Set<PendingImage>): NativeImageContent[] {
+  get canSteerModel(): boolean {
+    return !this.closed && this.modelReady;
+  }
+
+  get hasModelSteer(): boolean {
+    return Array.from(this.pending.values()).some(({ model }) => Boolean(model));
+  }
+
+  get model(): SteerModel | undefined {
+    return this.closed ? undefined : this.selectedModel;
+  }
+
+  resolve(
+    reference: string,
+    received: Set<PendingInput>,
+    supportsImages: boolean,
+    supportsModelSteer: boolean,
+  ): NativeImageContent[] {
     if (activeRuns.get(this.sessionId) !== this) return [];
     const entry = this.pending.get(reference);
-    if (!entry) return [];
+    if (!entry || (entry.model && !supportsModelSteer) || (entry.images.length > 0 && !supportsImages)) return [];
     received.add(entry);
     return entry.images;
   }
 
-  confirm(received: Set<PendingImage>): void {
+  confirm(received: Set<PendingInput>): void {
     for (const entry of received) {
       if (entry.delivered) continue;
       entry.delivered = true;
+      if (entry.model && entry.sequence > this.lastModelSequence) {
+        this.selectedModel = entry.model;
+        this.lastModelSequence = entry.sequence;
+      }
       const takeOver = entry.sequence > this.lastHandoff;
       if (takeOver) this.lastHandoff = entry.sequence;
       entry.onDelivered(takeOver);
@@ -86,21 +117,26 @@ export class ImageSteerRun {
   }
 }
 
-export function startImageSteerRun(sessionId: string, sessionKey: string): ImageSteerRun {
-  const run = new ImageSteerRun(sessionId, sessionKey);
+export function startSteerRun(sessionId: string, sessionKey: string): SteerRun {
+  const run = new SteerRun(sessionId, sessionKey);
   activeRuns.set(sessionId, run);
   return run;
 }
 
-export function findImageSteerRun(sessionId: string, sessionKey: string | undefined): ImageSteerRun | undefined {
+export function findSteerRun(sessionId: string, sessionKey?: string): SteerRun | undefined {
   const run = activeRuns.get(sessionId);
-  return run?.sessionKey === sessionKey ? run : undefined;
+  return !sessionKey || run?.sessionKey === sessionKey ? run : undefined;
 }
 
 /** Project only the model request. The OpenClaw transcript retains the text reference. */
-export function projectSteeredImages(context: Context, run?: ImageSteerRun): Context {
-  run?.enable();
-  const received = new Set<PendingImage>();
+export function projectSteeredInput(
+  context: Context,
+  run?: SteerRun,
+  supportsImages = true,
+  supportsModelSteer = false,
+): Context {
+  run?.enable(supportsModelSteer, supportsImages);
+  const received = new Set<PendingInput>();
   let changed = false;
   const messages = context.messages?.map((message) => {
     if (message.role !== "user" || !message.content) return message;
@@ -109,13 +145,13 @@ export function projectSteeredImages(context: Context, run?: ImageSteerRun): Con
       : message.content;
     let foundReference = false;
     const content = original.flatMap((block) => {
-      if (block.type !== "text" || !block.text?.includes("[[xy-steer-image:")) return [block];
+      if (block.type !== "text" || !block.text?.includes("[[xy-steer-")) return [block];
       const images: NativeImageContent[] = [];
       let refsInBlock = false;
-      const text = block.text.replace(IMAGE_REFERENCE, (_marker, reference: string) => {
+      const text = block.text.replace(STEER_REFERENCE, (_marker, reference: string) => {
         foundReference = true;
         refsInBlock = true;
-        if (run) images.push(...run.resolve(reference, received));
+        if (run) images.push(...run.resolve(reference, received, supportsImages, supportsModelSteer));
         return "";
       });
       // An image-only turn from a finished run still needs a valid user message.

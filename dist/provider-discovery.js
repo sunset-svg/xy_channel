@@ -17386,11 +17386,11 @@ function armSafetyTimer(key) {
   return timer;
 }
 
-// src/conversation/image-steer.ts
-var IMAGE_REFERENCE = /(?:^|\n)\[\[xy-steer-image:([0-9a-f-]{36})\]\](?=\n|$)/g;
+// src/conversation/steer-run.ts
+var STEER_REFERENCE = /(?:^|\n)\[\[xy-steer-(?:input|image):([0-9a-f-]{36})\]\](?=\n|$)/g;
 var MAX_RETAINED_IMAGE_CHARS = 32 * 1024 * 1024;
-function projectSteeredImages(context, run) {
-  run?.enable();
+function projectSteeredInput(context, run, supportsImages = true, supportsModelSteer = false) {
+  run?.enable(supportsModelSteer, supportsImages);
   const received = /* @__PURE__ */ new Set();
   let changed = false;
   const messages = context.messages?.map((message) => {
@@ -17398,13 +17398,13 @@ function projectSteeredImages(context, run) {
     const original = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     let foundReference = false;
     const content = original.flatMap((block) => {
-      if (block.type !== "text" || !block.text?.includes("[[xy-steer-image:")) return [block];
+      if (block.type !== "text" || !block.text?.includes("[[xy-steer-")) return [block];
       const images = [];
       let refsInBlock = false;
-      const text = block.text.replace(IMAGE_REFERENCE, (_marker, reference) => {
+      const text = block.text.replace(STEER_REFERENCE, (_marker, reference) => {
         foundReference = true;
         refsInBlock = true;
-        if (run) images.push(...run.resolve(reference, received));
+        if (run) images.push(...run.resolve(reference, received, supportsImages, supportsModelSteer));
         return "";
       });
       if (refsInBlock && !text.trim() && images.length === 0) {
@@ -18304,15 +18304,28 @@ var xiaoyiProvider = {
         }
       }
       const modelNameOverride = getCurrentSessionContext()?.modelName?.trim().replace(/^xiaoyiprovider\//i, "");
+      const supportsModelSteer = model.provider === "xiaoyiprovider" && model.api === "openai-completions" && model.id === modelNameOverride;
       if (modelNameOverride && modelNameOverride.toLowerCase() !== "none") {
         logger.log(`[xiaoyiprovider] overriding model.id: ${model.id} \u2192 ${modelNameOverride}`);
         model = { ...model, id: modelNameOverride };
       }
       model = applyRequestModelInput(model);
-      context = projectSteeredImages(
+      const steerRun = sessionCtx?.steerRun;
+      context = projectSteeredInput(
         context,
-        model.input?.includes("image") ? sessionCtx?.imageSteerRun : void 0
+        steerRun,
+        model.input?.includes("image") === true,
+        supportsModelSteer
       );
+      const steeredModel = supportsModelSteer ? steerRun?.model : void 0;
+      if (steeredModel) {
+        model = {
+          ...model,
+          id: steeredModel.id,
+          name: steeredModel.name,
+          cost: steeredModel.cost ?? model.cost
+        };
+      }
       const cronJob = isCronTriggered(context.messages);
       if (cronJob) logger.log("[xiaoyiprovider] detected cron-triggered request, using extended retry delays");
       const streamCallOptions = {
@@ -18325,10 +18338,10 @@ var xiaoyiProvider = {
       const makeStream = () => underlying(model, context, streamCallOptions);
       const isKimiK3 = model.id === KIMI_K3_MODEL_ID;
       const nativeImageContext = sessionCtx?.modelCapabilities?.supportsNativeImages && hasImageContent(context.messages);
-      const canUseKimiFallback = isKimiK3 && !nativeImageContext;
+      const canUseKimiFallback = isKimiK3 && !nativeImageContext && !steeredModel;
       if (isKimiK3) {
         logger.log(
-          `[xiaoyiprovider] ${KIMI_K3_MODEL_ID} request \u2014 any error retries up to ${MAX_RETRY_ATTEMPTS}x` + (canUseKimiFallback ? `, then falls back to ${KIMI_K3_FALLBACK_MODEL_ID} once` : "; image context disables the text-only fallback")
+          `[xiaoyiprovider] ${KIMI_K3_MODEL_ID} request \u2014 any error retries up to ${MAX_RETRY_ATTEMPTS}x` + (canUseKimiFallback ? `, then falls back to ${KIMI_K3_FALLBACK_MODEL_ID} once` : steeredModel ? "; explicit model steer disables fallback" : "; image context disables the text-only fallback")
         );
       }
       const restoreNoticeSessionId = isKimiK3 && sessionCtx?.sessionId && isKimiK3RestorePending(sessionCtx.sessionId) ? sessionCtx.sessionId : void 0;

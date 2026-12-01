@@ -1,4 +1,5 @@
 import type { ClawdbotConfig, RuntimeEnv } from "openclaw/plugin-sdk";
+import { type SteerModel } from "../model-input.js";
 import type { A2AJsonRpcRequest } from "../types.js";
 /**
  * Parameters for handling an XY message.
@@ -17,6 +18,8 @@ export interface HandleXYMessageParams {
     forceNewTurn?: boolean;
     /** The monitor admitted this same-model image message to the steer path. */
     steerNativeImages?: boolean;
+    /** Compatible same-provider model requested for the live run. */
+    steerModel?: SteerModel;
     /** Commit the monitor's model snapshot only after this complete turn is admitted. */
     onTurnAdmitted?: () => void;
 }
