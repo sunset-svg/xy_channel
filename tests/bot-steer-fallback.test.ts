@@ -382,6 +382,8 @@ describe("bot steer fallback sequencing", () => {
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
       taskId: "task-new", final: true, text: expect.stringContaining("图片插话未能加入"),
     }));
+    expect(mocks.sendA2AResponse.mock.calls[0][0]).not.toHaveProperty("errorCode");
+    expect(mocks.sendStatusUpdate).not.toHaveBeenCalled();
     expect(getCurrentTaskId("session-steer")).toBe("task-old");
     expect(mocks.tryDirectSteer).toHaveBeenCalledTimes(delivery === "unsupported" ? 0 : 1);
     expect(mocks.dispatchReplyFromConfig).not.toHaveBeenCalled();
@@ -409,19 +411,19 @@ describe("bot steer fallback sequencing", () => {
     expect(mocks.dispatchReplyFromConfig).not.toHaveBeenCalled();
   });
 
-  it("releases the image steer path even while its failure status is waiting on transport", async () => {
+  it("releases the image steer path even while its final text is waiting on transport", async () => {
     setupNativeImage();
-    let sendStatus!: () => void;
-    mocks.sendStatusUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => { sendStatus = resolve; }));
+    let finishSend!: () => void;
+    mocks.sendA2AResponse.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSend = resolve; }));
     try {
       await handleXYMessage({
         cfg: {}, runtime: { error: mocks.error }, message, accountId: "default", steerNativeImages: true,
       });
-      expect(mocks.sendStatusUpdate).toHaveBeenCalled();
-      expect(mocks.sendA2AResponse).not.toHaveBeenCalled();
+      expect(mocks.sendStatusUpdate).not.toHaveBeenCalled();
+      expect(mocks.sendA2AResponse).toHaveBeenCalledTimes(1);
       expect(getCurrentTaskId("session-steer")).toBe("task-old");
     } finally {
-      sendStatus?.();
+      finishSend?.();
       await getOrCreateSession("session-steer").outboundQueue.whenIdle();
     }
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({ taskId: "task-new", final: true }));
@@ -548,8 +550,10 @@ describe("bot steer fallback sequencing", () => {
     expect(mocks.dispatchReplyFromConfig).not.toHaveBeenCalled();
     expect(mocks.tryDirectSteer).not.toHaveBeenCalled();
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
-      final: true, errorCode: 99921111, text: expect.stringContaining("图片下载失败"),
+      final: true, text: expect.stringContaining("图片下载失败"),
     }));
+    expect(mocks.sendA2AResponse.mock.calls[0][0]).not.toHaveProperty("errorCode");
+    expect(mocks.sendStatusUpdate).not.toHaveBeenCalled();
     expect(getCurrentTaskId("session-steer")).toBe("task-old");
     expect(mocks.updateSessionStoreEntry).not.toHaveBeenCalled();
     expect(onTurnAdmitted).not.toHaveBeenCalled();
@@ -627,8 +631,11 @@ describe("bot steer fallback sequencing", () => {
       expect(mocks.updateSessionStoreEntry).not.toHaveBeenCalled();
       expect(onTurnAdmitted).not.toHaveBeenCalled();
       expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
-        final: true, errorCode: 99921111, text: expect.stringContaining("暂未执行"),
+        final: true, text: expect.stringContaining("暂未执行"),
       }));
+      expect(mocks.sendA2AResponse).toHaveBeenCalledTimes(1);
+      expect(mocks.sendA2AResponse.mock.calls[0][0]).not.toHaveProperty("errorCode");
+      expect(mocks.sendStatusUpdate).not.toHaveBeenCalled();
       expect(getCurrentTaskId("session-steer")).toBe(state === "cleared-task-chain" ? null : "task-old");
     } finally {
       vi.clearAllTimers();
@@ -652,6 +659,8 @@ describe("bot steer fallback sequencing", () => {
     expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
       final: true, text: expect.stringContaining("无法确认会话状态"),
     }));
+    expect(mocks.sendA2AResponse.mock.calls[0][0]).not.toHaveProperty("errorCode");
+    expect(mocks.sendStatusUpdate).not.toHaveBeenCalled();
     expect(getCurrentTaskId("session-steer")).toBe("task-old");
   });
 
