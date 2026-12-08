@@ -143,7 +143,11 @@ async function downloadRemoteFile(url: string, desiredFilename?: string): Promis
 const FILE_LIST_PARAMETER_SCHEMA = {
   oneOf: [
     { type: "array", items: { type: "string" } },
-    { type: "string", description: "可解析为字符串数组的 JSON 字符串" },
+    {
+      type: "string",
+      pattern: "^\\s*\\[[\\s\\S]*\\]\\s*$",
+      description: "JSON 数组字符串，使用方括号包住整个数组，每个元素用双引号包住",
+    },
   ],
 };
 

@@ -27260,7 +27260,11 @@ async function downloadRemoteFile(url, desiredFilename) {
 var FILE_LIST_PARAMETER_SCHEMA = {
   oneOf: [
     { type: "array", items: { type: "string" } },
-    { type: "string", description: "\u53EF\u89E3\u6790\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\u7684 JSON \u5B57\u7B26\u4E32" }
+    {
+      type: "string",
+      pattern: "^\\s*\\[[\\s\\S]*\\]\\s*$",
+      description: "JSON \u6570\u7EC4\u5B57\u7B26\u4E32\uFF0C\u4F7F\u7528\u65B9\u62EC\u53F7\u5305\u4F4F\u6574\u4E2A\u6570\u7EC4\uFF0C\u6BCF\u4E2A\u5143\u7D20\u7528\u53CC\u5F15\u53F7\u5305\u4F4F"
+    }
   ]
 };
 var sendFileToUserTool = {
