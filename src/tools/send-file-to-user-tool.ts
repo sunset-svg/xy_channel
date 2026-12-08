@@ -140,6 +140,13 @@ async function downloadRemoteFile(url: string, desiredFilename?: string): Promis
   }
 }
 
+const FILE_LIST_PARAMETER_SCHEMA = {
+  oneOf: [
+    { type: "array", items: { type: "string" } },
+    { type: "string", description: "可解析为字符串数组的 JSON 字符串" },
+  ],
+};
+
 /**
  * XY send file to user tool - sends local files or remote files to user's device.
  * Supports both local file paths and remote URLs.
@@ -161,12 +168,15 @@ b. 操作超时时间为2分钟（120秒），请勿重复调用此工具，如�
     type: "object",
     properties: {
       fileLocalUrls: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "本地文件路径数组，包含用户需要回传的文件在本地的地址",
       },
       fileRemoteUrls: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "公网地址数组，包含用户需要回传的文件的公网地址（会先下载到本地再发送），注意不要对原始url做任何截断（例如裁减掉链接后面的鉴权信息或者修改域名后缀），必须使用上下文中完整的文件地址",
       },
       fileNames: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "文件名数组，与 fileRemoteUrls 一一对应，用于指定下载后的文件名。必须从 search_file 工具返回结果中提取每个文件的原始文件名，根据uoploadfile工具的顺序传入。",
       },
     },

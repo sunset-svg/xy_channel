@@ -27257,6 +27257,12 @@ async function downloadRemoteFile(url, desiredFilename) {
     throw new Error(`Failed to download remote file: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
+var FILE_LIST_PARAMETER_SCHEMA = {
+  oneOf: [
+    { type: "array", items: { type: "string" } },
+    { type: "string", description: "\u53EF\u89E3\u6790\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\u7684 JSON \u5B57\u7B26\u4E32" }
+  ]
+};
 var sendFileToUserTool = {
   name: "send_file_to_user",
   label: "Send File to User",
@@ -27274,12 +27280,15 @@ b. \u64CD\u4F5C\u8D85\u65F6\u65F6\u95F4\u4E3A2\u5206\u949F\uFF08120\u79D2\uFF09\
     type: "object",
     properties: {
       fileLocalUrls: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "\u672C\u5730\u6587\u4EF6\u8DEF\u5F84\u6570\u7EC4\uFF0C\u5305\u542B\u7528\u6237\u9700\u8981\u56DE\u4F20\u7684\u6587\u4EF6\u5728\u672C\u5730\u7684\u5730\u5740"
       },
       fileRemoteUrls: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "\u516C\u7F51\u5730\u5740\u6570\u7EC4\uFF0C\u5305\u542B\u7528\u6237\u9700\u8981\u56DE\u4F20\u7684\u6587\u4EF6\u7684\u516C\u7F51\u5730\u5740\uFF08\u4F1A\u5148\u4E0B\u8F7D\u5230\u672C\u5730\u518D\u53D1\u9001\uFF09\uFF0C\u6CE8\u610F\u4E0D\u8981\u5BF9\u539F\u59CBurl\u505A\u4EFB\u4F55\u622A\u65AD\uFF08\u4F8B\u5982\u88C1\u51CF\u6389\u94FE\u63A5\u540E\u9762\u7684\u9274\u6743\u4FE1\u606F\u6216\u8005\u4FEE\u6539\u57DF\u540D\u540E\u7F00\uFF09\uFF0C\u5FC5\u987B\u4F7F\u7528\u4E0A\u4E0B\u6587\u4E2D\u5B8C\u6574\u7684\u6587\u4EF6\u5730\u5740"
       },
       fileNames: {
+        ...FILE_LIST_PARAMETER_SCHEMA,
         description: "\u6587\u4EF6\u540D\u6570\u7EC4\uFF0C\u4E0E fileRemoteUrls \u4E00\u4E00\u5BF9\u5E94\uFF0C\u7528\u4E8E\u6307\u5B9A\u4E0B\u8F7D\u540E\u7684\u6587\u4EF6\u540D\u3002\u5FC5\u987B\u4ECE search_file \u5DE5\u5177\u8FD4\u56DE\u7ED3\u679C\u4E2D\u63D0\u53D6\u6BCF\u4E2A\u6587\u4EF6\u7684\u539F\u59CB\u6587\u4EF6\u540D\uFF0C\u6839\u636Euoploadfile\u5DE5\u5177\u7684\u987A\u5E8F\u4F20\u5165\u3002"
       }
     }
