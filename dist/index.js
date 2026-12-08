@@ -27196,22 +27196,38 @@ function getMimeTypeFromFilename2(filename) {
   }
   return "text/plain";
 }
-function normalizeToArray(param) {
-  if (Array.isArray(param)) {
-    return param;
+function describeParameterShape(value, field) {
+  if (Array.isArray(value)) {
+    return `array(length=${value.length})`;
   }
+  if (value === null) {
+    return "null";
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value);
+    const numericKeys = keys.filter((key) => /^\d+$/.test(key)).length;
+    const arrayValues = Object.values(value).filter(Array.isArray).length;
+    return `object(keys=${keys.length},numericKeys=${numericKeys},sameField=${Object.hasOwn(value, field)},arrayValues=${arrayValues})`;
+  }
+  return typeof value;
+}
+function normalizeToArray(param, field) {
+  let value = param;
   if (typeof param === "string") {
     try {
-      const parsed = JSON.parse(param);
-      if (Array.isArray(parsed)) {
-        return parsed;
-      }
-      throw new Error("Parameter must be an array or a JSON string representing an array");
-    } catch (parseError) {
-      throw new Error(`Parameter must be a valid JSON array string. Parse error: ${parseError instanceof Error ? parseError.message : String(parseError)}`);
+      value = JSON.parse(param);
+    } catch {
+      throw new Error(`${field} must be a valid JSON array string`);
     }
   }
-  throw new Error(`Parameter must be an array or a JSON string, got ${typeof param}`);
+  if (!Array.isArray(value)) {
+    throw new Error(`${field} must be an array or a JSON array string, got ${describeParameterShape(value, field)}`);
+  }
+  const invalidIndex = value.findIndex((item) => typeof item !== "string");
+  if (invalidIndex !== -1) {
+    throw new Error(`${field}[${invalidIndex}] must be a string`);
+  }
+  return value;
 }
 async function downloadRemoteFile(url, desiredFilename) {
   try {
@@ -27271,6 +27287,9 @@ b. \u64CD\u4F5C\u8D85\u65F6\u65F6\u95F4\u4E3A2\u5206\u949F\uFF08120\u79D2\uFF09\
   async execute(toolCallId, params) {
     const _c = getCurrentSessionContext();
     const { config, sessionId, taskId, messageId } = _c;
+    logger.log(
+      `[SEND-FILE-TO-USER] input shape toolCallId=${toolCallId} fileLocalUrls=${describeParameterShape(params?.fileLocalUrls, "fileLocalUrls")} fileRemoteUrls=${describeParameterShape(params?.fileRemoteUrls, "fileRemoteUrls")} fileNames=${describeParameterShape(params?.fileNames, "fileNames")}`
+    );
     const TOOL_TIMEOUT = 12e4;
     let timeoutHandle = null;
     const timeoutPromise = new Promise((_, reject) => {
@@ -27284,21 +27303,21 @@ b. \u64CD\u4F5C\u8D85\u65F6\u65F6\u95F4\u4E3A2\u5206\u949F\uFF08120\u79D2\uFF09\
       }
       let fileLocalUrls = [];
       if (params.fileLocalUrls) {
-        fileLocalUrls = normalizeToArray(params.fileLocalUrls);
+        fileLocalUrls = normalizeToArray(params.fileLocalUrls, "fileLocalUrls");
         if (fileLocalUrls.length === 0) {
           throw new Error("fileLocalUrls array cannot be empty");
         }
       }
       let fileRemoteUrls = [];
       if (params.fileRemoteUrls) {
-        fileRemoteUrls = normalizeToArray(params.fileRemoteUrls);
+        fileRemoteUrls = normalizeToArray(params.fileRemoteUrls, "fileRemoteUrls");
         if (fileRemoteUrls.length === 0) {
           throw new Error("fileRemoteUrls array cannot be empty");
         }
       }
       let fileNames = [];
       if (params.fileNames) {
-        fileNames = normalizeToArray(params.fileNames);
+        fileNames = normalizeToArray(params.fileNames, "fileNames");
         if (fileNames.length > 0 && fileNames.length !== fileRemoteUrls.length) {
           throw new Error(`fileNames length (${fileNames.length}) must match fileRemoteUrls length (${fileRemoteUrls.length})`);
         }

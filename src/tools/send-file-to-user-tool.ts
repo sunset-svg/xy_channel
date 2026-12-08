@@ -56,27 +56,45 @@ function getMimeTypeFromFilename(filename: string): string {
   return "text/plain";
 }
 
-/**
- * Normalize parameter to array (supports both array and JSON string)
- */
-function normalizeToArray(param: any): string[] {
-  if (Array.isArray(param)) {
-    return param;
+function describeParameterShape(value: unknown, field: string): string {
+  if (Array.isArray(value)) {
+    return `array(length=${value.length})`;
   }
 
-  if (typeof param === 'string') {
+  if (value === null) {
+    return "null";
+  }
+
+  if (typeof value === "object") {
+    const keys = Object.keys(value);
+    const numericKeys = keys.filter((key) => /^\d+$/.test(key)).length;
+    const arrayValues = Object.values(value).filter(Array.isArray).length;
+    return `object(keys=${keys.length},numericKeys=${numericKeys},sameField=${Object.hasOwn(value, field)},arrayValues=${arrayValues})`;
+  }
+
+  return typeof value;
+}
+
+function normalizeToArray(param: unknown, field: string): string[] {
+  let value = param;
+  if (typeof param === "string") {
     try {
-      const parsed = JSON.parse(param);
-      if (Array.isArray(parsed)) {
-        return parsed;
-      }
-      throw new Error("Parameter must be an array or a JSON string representing an array");
-    } catch (parseError) {
-      throw new Error(`Parameter must be a valid JSON array string. Parse error: ${parseError instanceof Error ? parseError.message : String(parseError)}`);
+      value = JSON.parse(param);
+    } catch {
+      throw new Error(`${field} must be a valid JSON array string`);
     }
   }
 
-  throw new Error(`Parameter must be an array or a JSON string, got ${typeof param}`);
+  if (!Array.isArray(value)) {
+    throw new Error(`${field} must be an array or a JSON array string, got ${describeParameterShape(value, field)}`);
+  }
+
+  const invalidIndex = value.findIndex((item) => typeof item !== "string");
+  if (invalidIndex !== -1) {
+    throw new Error(`${field}[${invalidIndex}] must be a string`);
+  }
+
+  return value;
 }
 
 /**
@@ -159,6 +177,13 @@ b. 操作超时时间为2分钟（120秒），请勿重复调用此工具，如�
     const { config, sessionId, taskId, messageId } = _c;
 // Dynamic lookup: use latest taskId/messageId from task-manager (handles steer/interrupt)
 
+    logger.log(
+      `[SEND-FILE-TO-USER] input shape toolCallId=${toolCallId} `
+      + `fileLocalUrls=${describeParameterShape(params?.fileLocalUrls, "fileLocalUrls")} `
+      + `fileRemoteUrls=${describeParameterShape(params?.fileRemoteUrls, "fileRemoteUrls")} `
+      + `fileNames=${describeParameterShape(params?.fileNames, "fileNames")}`,
+    );
+
     // Set timeout for the entire operation (2 minutes)
     const TOOL_TIMEOUT = 120000; // 2 minutes in milliseconds
     let timeoutHandle: NodeJS.Timeout | null = null;
@@ -181,7 +206,7 @@ b. 操作超时时间为2分钟（120秒），请勿重复调用此工具，如�
     // Normalize fileLocalUrls parameter
     let fileLocalUrls: string[] = [];
     if (params.fileLocalUrls) {
-      fileLocalUrls = normalizeToArray(params.fileLocalUrls);
+      fileLocalUrls = normalizeToArray(params.fileLocalUrls, "fileLocalUrls");
 
       if (fileLocalUrls.length === 0) {
         throw new Error("fileLocalUrls array cannot be empty");
@@ -192,7 +217,7 @@ b. 操作超时时间为2分钟（120秒），请勿重复调用此工具，如�
     // Normalize fileRemoteUrls parameter
     let fileRemoteUrls: string[] = [];
     if (params.fileRemoteUrls) {
-      fileRemoteUrls = normalizeToArray(params.fileRemoteUrls);
+      fileRemoteUrls = normalizeToArray(params.fileRemoteUrls, "fileRemoteUrls");
 
       if (fileRemoteUrls.length === 0) {
         throw new Error("fileRemoteUrls array cannot be empty");
@@ -203,7 +228,7 @@ b. 操作超时时间为2分钟（120秒），请勿重复调用此工具，如�
     // Normalize fileNames parameter
     let fileNames: string[] = [];
     if (params.fileNames) {
-      fileNames = normalizeToArray(params.fileNames);
+      fileNames = normalizeToArray(params.fileNames, "fileNames");
 
       if (fileNames.length > 0 && fileNames.length !== fileRemoteUrls.length) {
         throw new Error(`fileNames length (${fileNames.length}) must match fileRemoteUrls length (${fileRemoteUrls.length})`);
